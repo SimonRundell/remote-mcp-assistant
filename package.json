@@ -1,0 +1,23 @@
+{
+  "name": "remote-mcp-assistant",
+  "version": "1.0.0",
+  "description": "MCP servers exposing local Outlook/Microsoft 365 calendar access and scoped filesystem access, both locally (stdio) and remotely (bearer-token HTTP + tunnel) for claude.ai in a browser.",
+  "type": "module",
+  "main": "src/outlook/index.js",
+  "bin": {
+    "outlook-calendar-mcp": "src/outlook/index.js",
+    "filesystem-mcp": "src/filesystem/index.js"
+  },
+  "scripts": {
+    "start:outlook": "node src/outlook/index.js",
+    "start:outlook:http": "node src/outlook/httpServer.js",
+    "start:filesystem": "node src/filesystem/index.js",
+    "start:filesystem:http": "node src/filesystem/httpServer.js"
+  },
+  "license": "CC-BY-NC-SA-4.0",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "express": "^5.2.1",
+    "zod": "^4.6.7"
+  }
+}

@@ -1,0 +1,134 @@
+import { z } from 'zod';
+
+/** Wraps a JSON-serializable result as MCP tool content. */
+function asToolResult(value) {
+  return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
+}
+
+/** Wraps a thrown Error as an MCP tool error result instead of letting it bubble as a transport-level failure. */
+function asToolError(err) {
+  return { content: [{ type: 'text', text: err.message }], isError: true };
+}
+
+/**
+ * Registers the filesystem tools on an MCP server instance. Shared between
+ * the stdio entry point (src/filesystem/index.js, for Claude Code/Desktop)
+ * and the HTTP entry point (src/filesystem/httpServer.js, for remote/browser
+ * clients) so both expose identical tool behaviour. Every tool is confined
+ * to the folders configured in `filesystem.allowedRoots` - see fsService.js.
+ * @param {import('@modelcontextprotocol/sdk/server/mcp.js').McpServer} server
+ * @param {import('./fsService.js').FilesystemService} filesystem
+ */
+export function registerTools(server, filesystem) {
+  server.tool(
+    'list_allowed_roots',
+    'Lists the folder(s) this server is configured to access. Call this first if unsure what is reachable.',
+    {},
+    async () => asToolResult({ allowedRoots: filesystem.listAllowedRoots() })
+  );
+
+  server.tool(
+    'list_directory',
+    'Lists the immediate contents (files and subfolders) of a directory.',
+    { path: z.string().describe('Absolute path to the directory, inside one of the allowed roots.') },
+    async ({ path }) => {
+      try {
+        return asToolResult(await filesystem.listDirectory(path));
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'read_file',
+    'Reads a file\'s contents. Use encoding "base64" for binary files (images, etc); defaults to "utf-8" text.',
+    {
+      path: z.string().describe('Absolute path to the file, inside one of the allowed roots.'),
+      encoding: z.enum(['utf-8', 'base64']).optional(),
+    },
+    async ({ path, encoding }) => {
+      try {
+        return asToolResult({ path, content: await filesystem.readFile(path, encoding) });
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'write_file',
+    'Creates a new file or overwrites an existing one, creating any missing parent folders. ' +
+      'Use encoding "base64" to write binary content; defaults to "utf-8" text.',
+    {
+      path: z.string().describe('Absolute path to the file, inside one of the allowed roots.'),
+      content: z.string().describe('File content (plain text, or base64 if encoding is "base64").'),
+      encoding: z.enum(['utf-8', 'base64']).optional(),
+    },
+    async ({ path, content, encoding }) => {
+      try {
+        return asToolResult(await filesystem.writeFile(path, content, encoding));
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'create_directory',
+    'Creates a directory, including any missing parent folders.',
+    { path: z.string().describe('Absolute path to the directory, inside one of the allowed roots.') },
+    async ({ path }) => {
+      try {
+        return asToolResult(await filesystem.createDirectory(path));
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'delete_file',
+    'Permanently deletes a single file. Cannot be undone through this tool. Refuses to delete directories - use delete_directory for that.',
+    { path: z.string().describe('Absolute path to the file, inside one of the allowed roots.') },
+    async ({ path }) => {
+      try {
+        return asToolResult(await filesystem.deleteFile(path));
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'delete_directory',
+    'Permanently deletes a directory. Cannot be undone through this tool. Non-empty directories require recursive: true.',
+    {
+      path: z.string().describe('Absolute path to the directory, inside one of the allowed roots.'),
+      recursive: z.boolean().optional().describe('Required to delete a non-empty directory and everything inside it.'),
+    },
+    async ({ path, recursive }) => {
+      try {
+        return asToolResult(await filesystem.deleteDirectory(path, recursive));
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
+  );
+
+  server.tool(
+    'move_path',
+    'Moves or renames a file or directory. Both the source and destination must be inside the allowed roots.',
+    {
+      sourcePath: z.string().describe('Current absolute path.'),
+      destinationPath: z.string().describe('New absolute path.'),
+    },
+    async ({ sourcePath, destinationPath }) => {
+      try {
+        return asToolResult(await filesystem.movePath(sourcePath, destinationPath));
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
+  );
+}

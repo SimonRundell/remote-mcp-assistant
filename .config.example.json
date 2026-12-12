@@ -1,0 +1,9 @@
+{
+  "cacheTtlMinutes": 5,
+  "filesystem": {
+    "allowedRoots": [
+      "C:/Users/you/Documents/Teaching",
+      "E:/Projects"
+    ]
+  }
+}
