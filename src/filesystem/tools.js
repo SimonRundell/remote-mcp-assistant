@@ -18,15 +18,38 @@ function asToolError(err) {
  * to the folders configured in `filesystem.allowedRoots` - see fsService.js.
  * @param {import('@modelcontextprotocol/sdk/server/mcp.js').McpServer} server
  * @param {import('./fsService.js').FilesystemService} filesystem
+ * @param {import('./searchService.js').SearchService} search
  * @param {import('./downloadService.js').DownloadService} [downloads] Only available over HTTP - the stdio
  *   entry point has no public URL to hand back, so create_zip_download isn't registered there.
  */
-export function registerTools(server, filesystem, downloads) {
+export function registerTools(server, filesystem, search, downloads) {
   server.tool(
     'list_allowed_roots',
     'Lists the folder(s) this server is configured to access. Call this first if unsure what is reachable.',
     {},
     async () => asToolResult({ allowedRoots: filesystem.listAllowedRoots() })
+  );
+
+  server.tool(
+    'search_files',
+    'Searches file contents for text across the allowed folders (or a specific file/subfolder if path is given). ' +
+      'Case-insensitive substring match by default; set regex: true for a regular expression. Skips binary files and ' +
+      'common build/dependency folders (node_modules, .git, dist, bin, obj, etc) - not a full indexer, so results can be ' +
+      'truncated on very large trees (e.g. searching an entire drive without narrowing path).',
+    {
+      query: z.string().describe('Text to search for, or a regular expression if regex is true.'),
+      path: z.string().optional().describe('Absolute path to scope the search to a file or folder. Defaults to every allowed root.'),
+      regex: z.boolean().optional(),
+      caseSensitive: z.boolean().optional(),
+      maxResults: z.number().int().min(1).max(500).optional().describe('Defaults to 200.'),
+    },
+    async ({ query, path, regex, caseSensitive, maxResults }) => {
+      try {
+        return asToolResult(await search.search(query, { path, regex, caseSensitive, maxResults }));
+      } catch (err) {
+        return asToolError(err);
+      }
+    }
   );
 
   server.tool(

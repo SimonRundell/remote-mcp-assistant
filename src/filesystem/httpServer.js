@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { loadConfig, loadOrCreateAuthToken } from '../config.js';
 import { FilesystemService } from './fsService.js';
+import { SearchService } from './searchService.js';
 import { DownloadService } from './downloadService.js';
 import { registerTools } from './tools.js';
 
@@ -20,6 +21,7 @@ import { registerTools } from './tools.js';
 const { allowedRoots, publicBaseUrl } = loadConfig();
 const authToken = loadOrCreateAuthToken('filesystem');
 const filesystem = new FilesystemService(allowedRoots);
+const search = new SearchService(filesystem);
 const downloads = new DownloadService(filesystem, publicBaseUrl);
 await downloads.resetOnStartup();
 const PORT = process.env.PORT ?? 8788;
@@ -70,7 +72,7 @@ app.use(express.json());
 
 app.post('/mcp', async (req, res) => {
   const server = new McpServer({ name: 'filesystem-mcp', version: '1.0.0' });
-  registerTools(server, filesystem, downloads);
+  registerTools(server, filesystem, search, downloads);
 
   try {
     // Stateless mode (sessionIdGenerator: undefined): a fresh server+transport

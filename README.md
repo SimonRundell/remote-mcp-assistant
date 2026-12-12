@@ -154,6 +154,7 @@ The stdio MCP servers (Claude Code/Desktop) work independently of whether this i
 ### Filesystem
 
 - **list_allowed_roots()** — the configured folder(s) this server can reach. Call first if unsure what's accessible.
+- **search_files(query, path?, regex?, caseSensitive?, maxResults?)** — searches file *contents* for text across the allowed roots (or a specific file/folder). See "Content search" below.
 - **list_directory(path)** — immediate contents (files/subfolders) of a directory.
 - **read_file(path, encoding?)** — file contents (`utf-8` text by default, `base64` for binary).
 - **write_file(path, content, encoding?)** — creates or overwrites a file, creating any missing parent folders.
@@ -164,6 +165,15 @@ The stdio MCP servers (Claude Code/Desktop) work independently of whether this i
 - **create_zip_download(path, expiryMinutes?)** — zips a file or folder and returns a time-limited public download link (default 15 minutes, max 120). HTTP-only — not registered on the stdio server, since the link only works while served by the HTTP process. See "Zip download links" below.
 
 All filesystem tools reject any path that resolves outside `allowedRoots`.
+
+### Content search
+
+`search_files` (`src/filesystem/searchService.js`) is a recursive, bounded text search — think a small built-in grep, not a real indexer. It's deliberately not .gitignore-aware; instead it prunes a fixed list of directory names before descending into them (`node_modules`, `.git`, `dist`, `build`, `bin`, `obj`, `venv`, `__pycache__`, etc.), skips binary files (sniffed via a null-byte check on the first 512 bytes), and enforces hard caps so a search against a huge root can never hang the server:
+
+- 2MB max per-file size, 20,000 files max scanned, 10 seconds max wall-clock time, 500 matches max (200 by default).
+- Hitting any cap sets `truncated: true` in the response rather than erroring — you get partial results plus a signal to narrow `path` and try again.
+
+Tested against this machine's actual `E:/` allowed root (a whole drive, dozens of projects): a realistic query scoped to one project folder returns in well under 100ms; an unscoped worst-case query across all of `E:/` hits the 10-second cap having scanned ~12,700 files, reports `truncated: true`, and returns cleanly rather than hanging — always pass `path` to scope a search when you can, since unscoped searches on a root this size are inherently a sampling of the tree, not exhaustive.
 
 ### Zip download links
 
