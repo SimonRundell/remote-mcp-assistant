@@ -9,11 +9,12 @@ namespace OutlookTrayMonitor;
 /// Hosts the tray icon for the lifetime of the app (no main window). Polls
 /// whether Outlook desktop is running and warns via a toast only on the
 /// running-to-not-running transition, not on every poll, to avoid spamming
-/// notifications while Outlook stays closed. Also starts and manages remote
-/// access (HTTP server + Cloudflare tunnel) for each MCP capability -
-/// Outlook and filesystem - as two independent pairs, each with its own
-/// port, tunnel, and bearer token, so one can be stopped/restarted without
-/// touching the other.
+/// notifications while Outlook stays closed. Also starts and manages the
+/// local HTTP server for each MCP capability - Outlook and filesystem - as
+/// two independent processes, each with its own port and bearer token, so
+/// one can be stopped/restarted without touching the other. Reachability
+/// from claude.ai comes from a stable Apache reverse proxy on a separate LAN
+/// box (not managed here) rather than a per-process public tunnel.
 /// </summary>
 internal sealed class TrayApplicationContext : ApplicationContext
 {
@@ -73,8 +74,7 @@ internal sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(intervalMenu);
 
         // One remote-access section per MCP capability, each independently
-        // startable/stoppable with its own status line, toggle, and
-        // "copy tunnel URL" item.
+        // startable/stoppable with its own status line and toggle.
         AddRemoteAccessSection(menu, "Outlook", "src/outlook/httpServer.js", 8787);
         AddRemoteAccessSection(menu, "Filesystem", "src/filesystem/httpServer.js", 8788);
 
@@ -110,9 +110,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
     }
 
     /// <summary>
-    /// Builds the status/toggle/copy-URL menu items for one capability and
-    /// wires up a RemoteAccessManager for it, appending the group to
-    /// _remoteAccessGroups so it gets started alongside the others.
+    /// Builds the status/toggle menu items for one capability and wires up a
+    /// RemoteAccessManager for it, appending the group to _remoteAccessGroups
+    /// so it gets started alongside the others.
     /// </summary>
     private void AddRemoteAccessSection(ContextMenuStrip menu, string label, string scriptRelativePath, int port)
     {
@@ -121,13 +121,9 @@ internal sealed class TrayApplicationContext : ApplicationContext
         menu.Items.Add(statusItem);
         var toggleItem = new ToolStripMenuItem($"Start {label} remote access");
         menu.Items.Add(toggleItem);
-        var copyUrlItem = new ToolStripMenuItem("Copy tunnel URL") { Enabled = false };
-        menu.Items.Add(copyUrlItem);
 
-        var group = new RemoteAccessGroup(label, scriptRelativePath, port, statusItem, toggleItem, copyUrlItem,
-            () => _uiContext);
+        var group = new RemoteAccessGroup(label, scriptRelativePath, port, statusItem, toggleItem, () => _uiContext);
         toggleItem.Click += (_, _) => group.Toggle();
-        copyUrlItem.Click += (_, _) => group.CopyUrl();
 
         _remoteAccessGroups.Add(group);
     }
@@ -251,36 +247,34 @@ internal sealed class TrayApplicationContext : ApplicationContext
 }
 
 /// <summary>
-/// Binds one RemoteAccessManager (one MCP capability's HTTP server + tunnel)
-/// to its three tray menu items and handles the toast/clipboard side effects,
-/// so TrayApplicationContext can run an arbitrary number of these side by
-/// side without capability-specific code.
+/// Binds one RemoteAccessManager (one MCP capability's HTTP server) to its
+/// status/toggle menu items and handles the toast side effect on first
+/// successful start, so TrayApplicationContext can run an arbitrary number
+/// of these side by side without capability-specific code.
 /// </summary>
 internal sealed class RemoteAccessGroup : IDisposable
 {
     private readonly string _label;
     private readonly ToolStripMenuItem _statusItem;
     private readonly ToolStripMenuItem _toggleItem;
-    private readonly ToolStripMenuItem _copyUrlItem;
     private readonly Func<SynchronizationContext?> _uiContext;
     private RemoteAccessManager? _manager;
+    private RemoteAccessStatus _lastStatus = RemoteAccessStatus.Stopped;
 
     public RemoteAccessGroup(
         string label, string scriptRelativePath, int port,
-        ToolStripMenuItem statusItem, ToolStripMenuItem toggleItem, ToolStripMenuItem copyUrlItem,
+        ToolStripMenuItem statusItem, ToolStripMenuItem toggleItem,
         Func<SynchronizationContext?> uiContext)
     {
         _label = label;
         _statusItem = statusItem;
         _toggleItem = toggleItem;
-        _copyUrlItem = copyUrlItem;
         _uiContext = uiContext;
 
         try
         {
             _manager = new RemoteAccessManager(label, scriptRelativePath, port);
             _manager.StatusChanged += status => _uiContext()?.Post(_ => OnStatusChanged(status), null);
-            _manager.UrlAssigned += url => _uiContext()?.Post(_ => OnUrlAssigned(url), null);
         }
         catch (Exception ex)
         {
@@ -300,12 +294,6 @@ internal sealed class RemoteAccessGroup : IDisposable
             _manager.Stop();
     }
 
-    public void CopyUrl()
-    {
-        if (_manager?.CurrentUrl is { } url)
-            Clipboard.SetText(url);
-    }
-
     private void OnStatusChanged(RemoteAccessStatus status)
     {
         _statusItem.Text = $"{_label} remote access: {status.ToString().ToLowerInvariant()}";
@@ -313,26 +301,15 @@ internal sealed class RemoteAccessGroup : IDisposable
             ? $"Stop {_label} remote access"
             : $"Start {_label} remote access";
 
-        if (status != RemoteAccessStatus.Running)
+        if (status == RemoteAccessStatus.Running && _lastStatus != RemoteAccessStatus.Running)
         {
-            _copyUrlItem.Enabled = false;
-            _copyUrlItem.Text = "Copy tunnel URL";
+            new ToastContentBuilder()
+                .AddText($"Remote access - {_label}")
+                .AddText("Now running and reachable through the configured reverse proxy.")
+                .Show();
         }
+        _lastStatus = status;
     }
-
-    private void OnUrlAssigned(string url)
-    {
-        _statusItem.Text = $"{_label} remote access: running";
-        _copyUrlItem.Enabled = true;
-        _copyUrlItem.Text = Truncate($"Copy tunnel URL ({url})", 127);
-
-        new ToastContentBuilder()
-            .AddText($"Remote access - {_label}")
-            .AddText($"claude.ai connector URL: {url}")
-            .Show();
-    }
-
-    private static string Truncate(string s, int max) => s.Length <= max ? s : s[..max];
 
     public void Dispose() => _manager?.Dispose();
 }

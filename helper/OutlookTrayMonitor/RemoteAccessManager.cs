@@ -6,37 +6,34 @@ namespace OutlookTrayMonitor;
 internal enum RemoteAccessStatus { Stopped, Starting, Running, Error }
 
 /// <summary>
-/// Manages the two child processes needed for claude.ai (browser) to reach
-/// one MCP capability (Outlook, filesystem, ...): the Node Streamable HTTP
-/// server for that capability and a Cloudflare quick tunnel in front of it.
-/// Restarts both together if either exits unexpectedly, since a quick
-/// tunnel's URL is only valid while paired with the HTTP server it was
-/// pointed at. One instance of this class per capability, each on its own
-/// port with its own independent tunnel.
+/// Manages the Node Streamable HTTP server child process for one MCP
+/// capability (Outlook, filesystem, ...), restarting it automatically if it
+/// exits unexpectedly. Reachability from claude.ai is provided by a stable
+/// Apache reverse proxy (cal.simonrundell.com) on a separate LAN box, not by
+/// a Cloudflare quick tunnel - keeping a public tunnel out of this process
+/// entirely avoids depending on trycloudflare.com's uptime/rate limits and
+/// avoids exposing a second, rotating public URL alongside the stable one.
+/// One instance of this class per capability, each on its own port.
 /// </summary>
 internal sealed class RemoteAccessManager : IDisposable
 {
     private const int RestartDelayMs = 5000;
-    private static readonly Regex TunnelUrlPattern = new(@"https://[a-z0-9-]+\.trycloudflare\.com", RegexOptions.Compiled);
+    private static readonly Regex ListeningPattern = new(@"HTTP server listening on http://127\.0\.0\.1:\d+/mcp", RegexOptions.Compiled);
 
     private readonly string _label;
     private readonly string _scriptRelativePath;
     private readonly int _httpPort;
     private readonly string _projectRoot;
-    private readonly string _cloudflaredPath;
 
     private Process? _nodeProcess;
-    private Process? _cloudflaredProcess;
     private bool _stopRequested;
     private bool _restarting;
 
     public RemoteAccessStatus Status { get; private set; } = RemoteAccessStatus.Stopped;
-    public string? CurrentUrl { get; private set; }
 
     public event Action<RemoteAccessStatus>? StatusChanged;
-    public event Action<string>? UrlAssigned;
 
-    /// <param name="label">Human-readable name shown in tray menus/toasts, e.g. "Outlook" or "Filesystem".</param>
+    /// <param name="label">Human-readable name shown in tray menus, e.g. "Outlook" or "Filesystem".</param>
     /// <param name="scriptRelativePath">Path to the capability's httpServer.js, relative to the project root, e.g. "src/outlook/httpServer.js".</param>
     /// <param name="httpPort">Port this capability's Node HTTP server listens on.</param>
     public RemoteAccessManager(string label, string scriptRelativePath, int httpPort)
@@ -47,7 +44,6 @@ internal sealed class RemoteAccessManager : IDisposable
         _projectRoot = FindProjectRoot(AppContext.BaseDirectory)
             ?? throw new InvalidOperationException(
                 "Could not locate the remote-mcp-assistant project root (expected package.json above this exe).");
-        _cloudflaredPath = ResolveCloudflaredPath();
     }
 
     public void Start()
@@ -61,15 +57,12 @@ internal sealed class RemoteAccessManager : IDisposable
     {
         _stopRequested = true;
         KillNode();
-        KillCloudflared();
-        CurrentUrl = null;
         SetStatus(RemoteAccessStatus.Stopped);
     }
 
     private void StartInternal()
     {
         SetStatus(RemoteAccessStatus.Starting);
-        CurrentUrl = null;
 
         var nodePsi = new ProcessStartInfo("node", _scriptRelativePath)
         {
@@ -81,29 +74,14 @@ internal sealed class RemoteAccessManager : IDisposable
         };
         nodePsi.EnvironmentVariables["PORT"] = _httpPort.ToString();
 
-        var cloudflaredPsi = new ProcessStartInfo(_cloudflaredPath, $"tunnel --url http://127.0.0.1:{_httpPort}")
-        {
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-        };
-
         try
         {
             _nodeProcess = new Process { StartInfo = nodePsi, EnableRaisingEvents = true };
             _nodeProcess.Exited += (_, _) => OnChildExited();
+            _nodeProcess.OutputDataReceived += (_, e) => HandleNodeLine(e.Data);
             _nodeProcess.Start();
             _nodeProcess.BeginOutputReadLine();
             _nodeProcess.BeginErrorReadLine();
-
-            _cloudflaredProcess = new Process { StartInfo = cloudflaredPsi, EnableRaisingEvents = true };
-            _cloudflaredProcess.OutputDataReceived += (_, e) => HandleCloudflaredLine(e.Data);
-            _cloudflaredProcess.ErrorDataReceived += (_, e) => HandleCloudflaredLine(e.Data);
-            _cloudflaredProcess.Exited += (_, _) => OnChildExited();
-            _cloudflaredProcess.Start();
-            _cloudflaredProcess.BeginOutputReadLine();
-            _cloudflaredProcess.BeginErrorReadLine();
         }
         catch (Exception)
         {
@@ -111,23 +89,22 @@ internal sealed class RemoteAccessManager : IDisposable
         }
     }
 
-    private void HandleCloudflaredLine(string? line)
+    /// <summary>
+    /// Watches stdout only for the one-line confirmation that the HTTP
+    /// server bound its port successfully, to flip status from Starting to
+    /// Running. Deliberately pattern-matches rather than logging the line
+    /// anywhere - the server also prints its bearer token on the line
+    /// directly above this one, and that must never be surfaced in the tray.
+    /// </summary>
+    private void HandleNodeLine(string? line)
     {
-        if (line is null) return;
-        var match = TunnelUrlPattern.Match(line);
-        if (!match.Success) return;
-
-        CurrentUrl = match.Value;
-        SetStatus(RemoteAccessStatus.Running);
-        UrlAssigned?.Invoke(match.Value);
+        if (line is not null && ListeningPattern.IsMatch(line))
+        {
+            SetStatus(RemoteAccessStatus.Running);
+        }
     }
 
-    /// <summary>
-    /// Fires when either child process exits on its own (crash, killed
-    /// externally, tunnel dropped). Restarts the pair together after a delay -
-    /// restarting only the survivor would leave a tunnel pointed at a dead
-    /// server or vice versa.
-    /// </summary>
+    /// <summary>Fires when the Node process exits on its own (crash, killed externally). Restarts it after a delay.</summary>
     private void OnChildExited()
     {
         if (_stopRequested || _restarting) return;
@@ -139,7 +116,6 @@ internal sealed class RemoteAccessManager : IDisposable
     private async Task RestartAfterDelayAsync()
     {
         KillNode();
-        KillCloudflared();
         await Task.Delay(RestartDelayMs);
         _restarting = false;
         if (_stopRequested) return;
@@ -153,15 +129,6 @@ internal sealed class RemoteAccessManager : IDisposable
         catch { /* already gone */ }
         _nodeProcess.Dispose();
         _nodeProcess = null;
-    }
-
-    private void KillCloudflared()
-    {
-        if (_cloudflaredProcess is null) return;
-        try { if (!_cloudflaredProcess.HasExited) _cloudflaredProcess.Kill(entireProcessTree: true); }
-        catch { /* already gone */ }
-        _cloudflaredProcess.Dispose();
-        _cloudflaredProcess = null;
     }
 
     private void SetStatus(RemoteAccessStatus status)
@@ -185,31 +152,9 @@ internal sealed class RemoteAccessManager : IDisposable
         return null;
     }
 
-    private static string ResolveCloudflaredPath()
-    {
-        var pathEnv = Environment.GetEnvironmentVariable("PATH") ?? "";
-        foreach (var dir in pathEnv.Split(Path.PathSeparator))
-        {
-            var candidate = Path.Combine(dir.Trim('"'), "cloudflared.exe");
-            if (File.Exists(candidate)) return candidate;
-        }
-
-        foreach (var fallback in new[]
-        {
-            @"C:\Program Files (x86)\cloudflared\cloudflared.exe",
-            @"C:\Program Files\cloudflared\cloudflared.exe",
-        })
-        {
-            if (File.Exists(fallback)) return fallback;
-        }
-
-        throw new InvalidOperationException("cloudflared.exe not found. Install it with: winget install Cloudflare.cloudflared");
-    }
-
     public void Dispose()
     {
         _stopRequested = true;
         KillNode();
-        KillCloudflared();
     }
 }

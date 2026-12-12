@@ -5,7 +5,7 @@ A pair of independent MCP servers for giving an AI assistant (Claude Code/Deskto
 - **Outlook** — read/write access to a Microsoft 365 / Outlook calendar (and draft-only email composition), via COM automation against the Outlook desktop app you're already signed into. No Azure app registration, no admin consent.
 - **Filesystem** — read/write/create/delete access to a configured set of local folders, so the same remote-development/lesson-planning workflow available on Claude desktop is also available from claude.ai in a browser, reaching back onto this machine.
 
-This is a fork of `outlook-calendar-mcp` — that project stays Outlook-only; this one adds the filesystem capability alongside it, as a second, fully independent MCP server (own port, own tunnel, own bearer token). Stopping/breaking one never affects the other.
+This is a fork of `outlook-calendar-mcp` — that project stays Outlook-only; this one adds the filesystem capability alongside it, as a second, fully independent MCP server (own port, own bearer token). Stopping/breaking one never affects the other.
 
 ## How it works
 
@@ -69,14 +69,14 @@ claude mcp add filesystem-assistant -- node "E:\remote-mcp-assistant\src\filesys
 
 ## Remote access for claude.ai (browser)
 
-Everything in steps 1–4 above uses **stdio**: Claude Code/Desktop spawn the server as a local subprocess on your machine. claude.ai in a browser runs in Anthropic's cloud and has no access to your PC — it can only use a remote MCP server reachable over the public internet. So each capability is also exposed through a tunnel, as two **entirely independent** chains:
+Everything in steps 1–4 above uses **stdio**: Claude Code/Desktop spawn the server as a local subprocess on your machine. claude.ai in a browser runs in Anthropic's cloud and has no access to your PC — it can only use a remote MCP server reachable over the public internet. So each capability is also exposed publicly, as two **entirely independent** chains:
 
-- `claude.ai → internet → Cloudflare quick tunnel → http://127.0.0.1:8787 → OutlookCalendarHelper.exe → Outlook`
-- `claude.ai → internet → Cloudflare quick tunnel → http://127.0.0.1:8788 → fsService.js → your configured folders`
+- `claude.ai → internet → Apache reverse proxy (192.168.0.118) → http://192.168.0.14:8787 → OutlookCalendarHelper.exe → Outlook`
+- `claude.ai → internet → Apache reverse proxy (192.168.0.118) → http://192.168.0.14:8788 → fsService.js → your configured folders`
 
-Both chains — the two Node HTTP servers and their two Cloudflare Tunnels — are managed automatically by the tray monitor (`helper/OutlookTrayMonitor/`, specifically `RemoteAccessManager`/`RemoteAccessGroup`), not by hand in a terminal. You need `cloudflared` installed once (`winget install Cloudflare.cloudflared`).
+Both Node HTTP servers are managed automatically by the tray monitor (`helper/OutlookTrayMonitor/`, specifically `RemoteAccessManager`/`RemoteAccessGroup`), not by hand in a terminal — it starts each one, restarts it if it crashes, and never needs anything else installed. There is deliberately **no public tunnel** (e.g. Cloudflare Tunnel) in this chain: both HTTP servers only ever bind `127.0.0.1`, and the only thing that makes them internet-reachable is the Apache reverse proxy on the LAN described below — a single, stable, self-controlled entry point, rather than a third-party quick-tunnel service with its own uptime/rate-limit behaviour and a public URL that rotates on every restart.
 
-Each capability generates and persists its **own** bearer token into `.config.json` on first run (`outlookAuthToken`, `filesystemAuthToken`) — read them from there (the tray monitor hides its child processes' console output). Deliberately separate tokens: you can revoke filesystem access without breaking calendar access, and vice versa. **The filesystem token is the more sensitive of the two** — see the section below.
+Each capability generates and persists its **own** bearer token into `.config.json` on first run (`outlookAuthToken`, `filesystemAuthToken`) — read them from there (the tray monitor hides its child processes' console output, specifically to avoid ever printing a bearer token somewhere visible). Deliberately separate tokens: you can revoke filesystem access without breaking calendar access, and vice versa. **The filesystem token is the more sensitive of the two** — see the section below.
 
 ### Add the custom connectors in claude.ai
 
@@ -96,7 +96,7 @@ ProxyPassReverse /fs-mcp http://192.168.0.14:8788/mcp
 
 Present in both `cal.simonrundell.com.conf` and `cal.simonrundell.com-le-ssl.conf`, alongside the existing `/mcp` block. The two paths are deliberately distinct even though they share a hostname — they carry different bearer tokens and different trust levels (read-only-ish calendar vs. filesystem CRUD), so nothing should ever conflate them.
 
-The Cloudflare quick-tunnel path described above still works as a fallback and still auto-starts via the tray monitor, but the Apache path is the one actually in use — it doesn't rotate like the quick tunnel does.
+This is the **only** way either capability is reachable from the internet — there is no tunnel fallback. If this Apache proxy or the LAN path to it is down, claude.ai simply can't reach either server (the stdio path for Claude Code/Desktop is unaffected either way).
 
 ### Filesystem access and security
 
@@ -110,15 +110,11 @@ What's **not** built in, by design — treat as your own responsibility: there's
 
 ### Why it auto-starts (a deliberate tradeoff)
 
-Both remote-access pairs *do* start automatically every time you log in, alongside the Outlook monitor — convenience over the alternative of remembering to turn it on. Right-click the tray icon → **Stop Outlook remote access** / **Stop Filesystem remote access** to turn either off individually; it won't come back until you start it again or the tray monitor restarts.
-
-### The URL changes on every restart
-
-Without a Cloudflare account + your own domain, this uses a free **quick tunnel** per capability, each getting a new random `https://<three-random-words>.trycloudflare.com` address on every (re)start — including automatic restarts after a crash. The tray shows a toast naming which capability got a new URL. A **named tunnel** (Cloudflare account + domain) gives a permanent URL instead; `RemoteAccessManager.cs` would need updating to run `cloudflared tunnel run <name>` per capability if you set one up.
+Both remote-access servers *do* start automatically every time you log in, alongside the Outlook monitor — convenience over the alternative of remembering to turn it on. Right-click the tray icon → **Stop Outlook remote access** / **Stop Filesystem remote access** to turn either off individually; it won't come back until you start it again or the tray monitor restarts.
 
 ## Tray monitor
 
-`helper/OutlookTrayMonitor/` is a separate, persistent app that sits in the system tray, watches whether Outlook is running, and manages both remote-access chains above via one `RemoteAccessGroup` per capability (`TrayApplicationContext.cs`).
+`helper/OutlookTrayMonitor/` is a separate, persistent app that sits in the system tray, watches whether Outlook is running, and manages both remote-access HTTP servers above via one `RemoteAccessGroup` per capability (`TrayApplicationContext.cs`).
 
 Build it the same way:
 
@@ -134,7 +130,7 @@ Then run `helper/OutlookTrayMonitor/bin/Release/net8.0-windows10.0.19041.0/Outlo
 - Polls Outlook every 60 seconds by default; right-click → **Check interval** to change it (30s–10min).
 - Right-click → **Launch Outlook** / **Check now**.
 - Fires a toast only on the Outlook running→not-running transition.
-- Starts both remote-access pairs (Outlook on 8787, Filesystem on 8788), each independently restarting after a 5-second delay if either of its two child processes exits unexpectedly.
+- Starts both remote-access HTTP servers (Outlook on 8787, Filesystem on 8788), each independently restarting after a 5-second delay if it exits unexpectedly. A toast fires the first time each one comes up running.
 
 The stdio MCP servers (Claude Code/Desktop) work independently of whether this is running — only the claude.ai/browser path depends on it.
 
@@ -168,8 +164,7 @@ All filesystem tools reject any path that resolves outside `allowedRoots`.
 - Outlook: only sees the default calendar of the Outlook profile's default mail store; requires Outlook desktop (Windows only).
 - Filesystem: no undo/trash and no audit log — see "Filesystem access and security" above. Confined strictly to `allowedRoots`, which must be configured before the filesystem server will even start.
 - All `bin/`/`obj/` folders (both C# projects) are gitignored — rebuild with `dotnet build -c Release` on any machine you run this on.
-- The HTTP/tunnel path (for claude.ai) only works while your PC, the relevant HTTP server, and its tunnel (or reverse proxy) are all running simultaneously — it's not an always-available cloud service.
-- The quick tunnels' URLs are not stable across restarts, and Cloudflare gives no uptime guarantee for them.
+- The HTTP path (for claude.ai) only works while your PC, the relevant HTTP server, and the Apache reverse proxy are all running simultaneously — it's not an always-available cloud service, and there's no tunnel fallback if the LAN path to the proxy is down.
 - Within each capability, its write tools share that capability's bearer token with its read tools — e.g. the Outlook token covers both reading and creating/deleting events. The two capabilities do **not** share a token with each other.
 
 ## Why email is draft-only

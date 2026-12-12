@@ -7,11 +7,11 @@ import { OutlookCalendarService } from './outlookService.js';
 import { registerTools } from './tools.js';
 
 // Remote entry point for clients that can't spawn a local stdio process
-// (e.g. claude.ai in a browser), reached via a tunnel (e.g. Cloudflare
-// Tunnel) in front of this. Deliberately does NOT use the SDK's
+// (e.g. claude.ai in a browser), reached via an Apache reverse proxy on the
+// LAN in front of this. Deliberately does NOT use the SDK's
 // createMcpExpressApp() helper: that applies DNS-rebinding protection which
-// only allows Host: localhost/127.0.0.1, and would reject every tunnelled
-// request (whose Host header is the public tunnel hostname, not localhost).
+// only allows Host: localhost/127.0.0.1, and would reject every proxied
+// request (whose Host header is the public hostname, not localhost).
 // The bearer token below is the real auth boundary here instead.
 
 const { cacheTtlMinutes } = loadConfig();
