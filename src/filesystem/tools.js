@@ -18,8 +18,10 @@ function asToolError(err) {
  * to the folders configured in `filesystem.allowedRoots` - see fsService.js.
  * @param {import('@modelcontextprotocol/sdk/server/mcp.js').McpServer} server
  * @param {import('./fsService.js').FilesystemService} filesystem
+ * @param {import('./downloadService.js').DownloadService} [downloads] Only available over HTTP - the stdio
+ *   entry point has no public URL to hand back, so create_zip_download isn't registered there.
  */
-export function registerTools(server, filesystem) {
+export function registerTools(server, filesystem, downloads) {
   server.tool(
     'list_allowed_roots',
     'Lists the folder(s) this server is configured to access. Call this first if unsure what is reachable.',
@@ -131,4 +133,24 @@ export function registerTools(server, filesystem) {
       }
     }
   );
+
+  if (downloads) {
+    server.tool(
+      'create_zip_download',
+      'Zips a file or folder and returns a time-limited download link (default 15 minutes, max 120) that works in any ' +
+        'browser - no login or token needed, just the link itself, so treat it like any shareable link. The zip is deleted ' +
+        'once the link expires.',
+      {
+        path: z.string().describe('Absolute path to the file or folder to zip, inside one of the allowed roots.'),
+        expiryMinutes: z.number().int().min(1).max(120).optional().describe('How long the link stays valid. Defaults to 15.'),
+      },
+      async ({ path, expiryMinutes }) => {
+        try {
+          return asToolResult(await downloads.createZipDownload(path, expiryMinutes));
+        } catch (err) {
+          return asToolError(err);
+        }
+      }
+    );
+  }
 }

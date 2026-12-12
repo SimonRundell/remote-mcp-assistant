@@ -29,6 +29,23 @@ export class FilesystemService {
   }
 
   /**
+   * Resolves and bounds-checks a path without performing any filesystem
+   * operation - for callers (e.g. the zip-download tool) that need a
+   * validated absolute path before doing their own I/O.
+   * @param {string} requestedPath
+   * @returns {Promise<string>}
+   */
+  async resolvePath(requestedPath) {
+    return this._resolveInBounds(requestedPath);
+  }
+
+  /** True if `resolvedPath` (already bounds-checked) is exactly one of the configured allowed roots. */
+  isAllowedRoot(resolvedPath) {
+    const candidate = CASE_INSENSITIVE ? resolvedPath.toLowerCase() : resolvedPath;
+    return this._roots.some(root => (CASE_INSENSITIVE ? root.toLowerCase() : root) === candidate);
+  }
+
+  /**
    * Resolves `requestedPath` to an absolute path and verifies it is inside
    * one of the allowed roots, following symlinks on the deepest existing
    * ancestor so a symlink planted inside an allowed root can't point outside

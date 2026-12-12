@@ -4,6 +4,7 @@
     "allowedRoots": [
       "C:/Users/you/Documents/Teaching",
       "E:/Projects"
-    ]
+    ],
+    "publicBaseUrl": "https://cal.simonrundell.com"
   }
 }

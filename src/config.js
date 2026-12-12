@@ -16,13 +16,18 @@ function readConfigFile() {
 
 /**
  * Loads shared server configuration from .config.json.
- * @returns {{ cacheTtlMinutes: number, allowedRoots: string[] }}
+ * @returns {{ cacheTtlMinutes: number, allowedRoots: string[], publicBaseUrl: string | null }}
  */
 export function loadConfig() {
   const fileConfig = readConfigFile();
   return {
     cacheTtlMinutes: fileConfig.cacheTtlMinutes ?? 5,
     allowedRoots: fileConfig.filesystem?.allowedRoots ?? [],
+    // Public URL the filesystem server is reachable at (e.g. the Apache
+    // reverse proxy's hostname), used to build full download links that
+    // actually work when clicked outside this machine. Without it,
+    // create_zip_download can only return a path, not a clickable URL.
+    publicBaseUrl: fileConfig.filesystem?.publicBaseUrl ?? null,
   };
 }
 

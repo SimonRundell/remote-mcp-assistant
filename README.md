@@ -48,13 +48,15 @@ npm install
     "allowedRoots": [
       "C:/Users/you/Documents/Teaching",
       "E:/Projects"
-    ]
+    ],
+    "publicBaseUrl": "https://cal.simonrundell.com"
   }
 }
 ```
 
 - `cacheTtlMinutes` — only used by the Outlook side; how long a fetched calendar window is reused before re-querying Outlook.
 - `filesystem.allowedRoots` — the **only** folders the filesystem server can ever touch. Every filesystem tool call resolves its target path and verifies it falls inside one of these trees (following symlinks, so a symlink planted inside an allowed root can't point outside it) before touching disk. List specific project/teaching folders here, not a drive root — the smaller the scope, the smaller the blast radius if the bearer token ever leaks.
+- `filesystem.publicBaseUrl` — the public hostname the filesystem server is reachable at (see "Remote access" below). Needed only for `create_zip_download` to build a working link; without it, that one tool fails with an explanatory error, everything else works as normal.
 
 Bearer tokens (`outlookAuthToken`, `filesystemAuthToken`) are generated into this same file automatically on first run of each HTTP server — see "Remote access" below.
 
@@ -87,14 +89,18 @@ This needs **two** separate custom connectors in claude.ai → Settings → Plug
 | Outlook | `https://cal.simonrundell.com/mcp` (stable) | `Authorization: Bearer <outlookAuthToken>` |
 | Filesystem | `https://cal.simonrundell.com/fs-mcp` (stable) | `Authorization: Bearer <filesystemAuthToken>` |
 
-Both are served by the same Apache reverse proxy on the LAN (`192.168.0.118`, same box as the original calendar setup) — one hostname, two distinct paths, same pattern as the existing `/mcp` block but pointed at port 8788 instead of 8787:
+Both are served by the same Apache reverse proxy on the LAN (`192.168.0.118`, same box as the original calendar setup) — one hostname, distinct paths per concern, same pattern as the existing `/mcp` block but pointed at port 8788 instead of 8787:
 
 ```apache
 ProxyPass /fs-mcp http://192.168.0.14:8788/mcp flushpackets=on
 ProxyPassReverse /fs-mcp http://192.168.0.14:8788/mcp
+ProxyPass /fs-dl http://192.168.0.14:8788/fs-dl flushpackets=on
+ProxyPassReverse /fs-dl http://192.168.0.14:8788/fs-dl
 ```
 
-Present in both `cal.simonrundell.com.conf` and `cal.simonrundell.com-le-ssl.conf`, alongside the existing `/mcp` block. The two paths are deliberately distinct even though they share a hostname — they carry different bearer tokens and different trust levels (read-only-ish calendar vs. filesystem CRUD), so nothing should ever conflate them.
+`/fs-dl` is the zip-download route (see "Zip download links" below) — same backend process and port as `/fs-mcp`, just a different Express route within it, proxied separately since it's reached by a plain browser GET rather than an MCP tool call.
+
+Present in both `cal.simonrundell.com.conf` and `cal.simonrundell.com-le-ssl.conf`, alongside the existing `/mcp` block. The paths are deliberately distinct even though they share a hostname — `/mcp` and `/fs-mcp` carry different bearer tokens and different trust levels (read-only-ish calendar vs. filesystem CRUD), and `/fs-dl` carries no bearer token at all (see below), so nothing should ever conflate them.
 
 This is the **only** way either capability is reachable from the internet — there is no tunnel fallback. If this Apache proxy or the LAN path to it is down, claude.ai simply can't reach either server (the stdio path for Claude Code/Desktop is unaffected either way).
 
@@ -155,8 +161,22 @@ The stdio MCP servers (Claude Code/Desktop) work independently of whether this i
 - **delete_file(path)** — permanently deletes a single file. Irreversible through this tool.
 - **delete_directory(path, recursive?)** — permanently deletes a directory; non-empty requires `recursive: true`.
 - **move_path(sourcePath, destinationPath)** — moves/renames a file or directory.
+- **create_zip_download(path, expiryMinutes?)** — zips a file or folder and returns a time-limited public download link (default 15 minutes, max 120). HTTP-only — not registered on the stdio server, since the link only works while served by the HTTP process. See "Zip download links" below.
 
 All filesystem tools reject any path that resolves outside `allowedRoots`.
+
+### Zip download links
+
+`create_zip_download` is for getting a file or folder out of this machine and into your hands in the browser — e.g. "zip up this project and give me a link" — without you needing filesystem/SSH access yourself. It zips the target (always a `.zip`, even for a single file, via `archiver`) into `downloads/` (gitignored) and returns a URL like `https://cal.simonrundell.com/fs-dl/<256-bit-id>`.
+
+That id **is the entire security model for the link** — deliberately not the bearer token:
+- A browser following a clicked link can't attach a custom `Authorization` header, so the download route (`GET /fs-dl/:id`, in `src/filesystem/httpServer.js`) is registered *before* the bearer-auth middleware and has none.
+- Instead, the id is 256 bits of randomness from `crypto.randomBytes`, handed out only once, by `create_zip_download` itself, and never logged anywhere.
+- It expires (default 15 min, configurable 1–120 via `expiryMinutes`) — on expiry the in-memory record and the zip file on disk are both deleted (`DownloadService._expire`). An unknown and an expired id return the identical 404, so there's nothing to distinguish them from outside.
+- Refuses to zip an allowed root itself (same guard pattern as `delete_directory`) — stops "zip my whole E: drive" from being one careless tool call.
+- Links don't survive a restart: `resetOnStartup()` wipes `downloads/` on every launch, since the in-memory id→file map that made those links valid dies with the old process anyway.
+
+Treat an issued link exactly like you'd treat any other shareable download link — anyone who has it before it expires can download that one archive. Don't paste it anywhere public.
 
 ## Limitations
 
@@ -166,6 +186,7 @@ All filesystem tools reject any path that resolves outside `allowedRoots`.
 - All `bin/`/`obj/` folders (both C# projects) are gitignored — rebuild with `dotnet build -c Release` on any machine you run this on.
 - The HTTP path (for claude.ai) only works while your PC, the relevant HTTP server, and the Apache reverse proxy are all running simultaneously — it's not an always-available cloud service, and there's no tunnel fallback if the LAN path to the proxy is down.
 - Within each capability, its write tools share that capability's bearer token with its read tools — e.g. the Outlook token covers both reading and creating/deleting events. The two capabilities do **not** share a token with each other.
+- `create_zip_download` links don't require the bearer token (can't, for a plain browser link) — see "Zip download links" above for the actual security model. They also don't survive a filesystem server restart.
 
 ## Why email is draft-only
 

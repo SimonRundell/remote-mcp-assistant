@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { loadConfig, loadOrCreateAuthToken } from '../config.js';
 import { FilesystemService } from './fsService.js';
+import { DownloadService } from './downloadService.js';
 import { registerTools } from './tools.js';
 
 // Remote entry point for clients that can't spawn a local stdio process
@@ -16,9 +17,11 @@ import { registerTools } from './tools.js';
 // allowedRoots confinement in fsService.js, since this token (unlike the
 // Outlook one) grants filesystem read/write/delete.
 
-const { allowedRoots } = loadConfig();
+const { allowedRoots, publicBaseUrl } = loadConfig();
 const authToken = loadOrCreateAuthToken('filesystem');
 const filesystem = new FilesystemService(allowedRoots);
+const downloads = new DownloadService(filesystem, publicBaseUrl);
+await downloads.resetOnStartup();
 const PORT = process.env.PORT ?? 8788;
 
 console.log(`Auth token (paste into claude.ai's custom connector as "Authorization: Bearer ${authToken}"):`);
@@ -40,12 +43,34 @@ function requireAuth(req, res, next) {
 }
 
 const app = express();
+
+// Registered *before* requireAuth deliberately: this route is reached by a
+// browser following a plain link, which can't attach a custom Authorization
+// header. Its security instead comes from the id itself being an unguessable
+// 256-bit value handed out only via create_zip_download, time-limited, and
+// never logged anywhere (see DownloadService).
+app.get('/fs-dl/:id', (req, res) => {
+  const entry = downloads.get(req.params.id);
+  if (!entry) {
+    res.status(404).type('text/plain').send('This download link has expired or does not exist.');
+    return;
+  }
+  res.download(entry.filePath, entry.filename, err => {
+    if (err) {
+      console.error('Error serving download:', err);
+      if (!res.headersSent) {
+        res.status(500).type('text/plain').send('Could not read the archive.');
+      }
+    }
+  });
+});
+
 app.use(requireAuth);
 app.use(express.json());
 
 app.post('/mcp', async (req, res) => {
   const server = new McpServer({ name: 'filesystem-mcp', version: '1.0.0' });
-  registerTools(server, filesystem);
+  registerTools(server, filesystem, downloads);
 
   try {
     // Stateless mode (sessionIdGenerator: undefined): a fresh server+transport
