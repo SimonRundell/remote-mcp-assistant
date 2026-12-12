@@ -154,7 +154,7 @@ The stdio MCP servers (Claude Code/Desktop) work independently of whether this i
 ### Filesystem
 
 - **list_allowed_roots()** — the configured folder(s) this server can reach. Call first if unsure what's accessible.
-- **search_files(query, path?, regex?, caseSensitive?, maxResults?)** — searches file *contents* for text across the allowed roots (or a specific file/folder). See "Content search" below.
+- **search_files(query, path?, regex?, caseSensitive?, extensions?, invert?, maxResults?)** — searches file *contents* for text across the allowed roots (or a specific file/folder), including Office documents; `invert` finds files *missing* the query instead. See "Content search" below.
 - **list_directory(path)** — immediate contents (files/subfolders) of a directory.
 - **read_file(path, encoding?)** — file contents (`utf-8` text by default, `base64` for binary).
 - **write_file(path, content, encoding?)** — creates or overwrites a file, creating any missing parent folders.
@@ -174,6 +174,10 @@ All filesystem tools reject any path that resolves outside `allowedRoots`.
 - Hitting any cap sets `truncated: true` in the response rather than erroring — you get partial results plus a signal to narrow `path` and try again.
 
 Tested against this machine's actual `E:/` allowed root (a whole drive, dozens of projects): a realistic query scoped to one project folder returns in well under 100ms; an unscoped worst-case query across all of `E:/` hits the 10-second cap having scanned ~12,700 files, reports `truncated: true`, and returns cleanly rather than hanging — always pass `path` to scope a search when you can, since unscoped searches on a root this size are inherently a sampling of the tree, not exhaustive.
+
+**Office documents**: `search_files` understands Office Open XML files — `.docx`/`.xlsx`/`.pptx` and their macro-enabled/template variants (`.docm`, `.xlsm`, `.pptm`, `.dotx`, etc) — via `src/filesystem/officeTextExtractor.js`, since these are zip archives of XML at the byte level and would otherwise (correctly, but unhelpfully) get flagged as binary and skipped. It extracts one "line" per paragraph (Word/PowerPoint) or string-table entry (Excel's shared strings, plus inline cell strings), so a match's `line` number is a position within the *extracted* text, not a literal page/paragraph number in the original document. Office files get a larger size ceiling (20MB vs 2MB for plain text) since embedded images inflate the package without affecting how much text there is to search. **Not supported**: legacy pre-2007 binary `.doc`/`.xls`/`.ppt` (an entirely different, OLE-based file format) — these are reported as unreadable, same as any other binary file.
+
+**Finding files that *lack* something** (`invert: true`): instead of per-line matches, returns `filesWithoutMatch` — files that were read successfully and didn't contain the query — plus `unreadableFiles`, a separate list for anything that couldn't be checked at all (e.g. a legacy `.doc`). That split matters: an unreadable file is not the same claim as "confirmed missing", so it's never silently folded into `filesWithoutMatch`. Strongly pair this with `extensions` (e.g. `["docx"]`) — without it, an unscoped inverted search returns every non-matching file in the tree, which is rarely what you want. Example: *"which student worksheets don't link to our retrieval site"* → `search_files({ query: "retrieval.toolsforteaching.co.uk", extensions: ["docx"], invert: true, path: "<folder>" })`.
 
 ### Zip download links
 

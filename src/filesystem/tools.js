@@ -33,19 +33,25 @@ export function registerTools(server, filesystem, search, downloads) {
   server.tool(
     'search_files',
     'Searches file contents for text across the allowed folders (or a specific file/subfolder if path is given). ' +
-      'Case-insensitive substring match by default; set regex: true for a regular expression. Skips binary files and ' +
-      'common build/dependency folders (node_modules, .git, dist, bin, obj, etc) - not a full indexer, so results can be ' +
+      'Case-insensitive substring match by default; set regex: true for a regular expression. Understands Office Open ' +
+      'XML documents (.docx/.xlsx/.pptx and macro-enabled/template variants) by extracting their text - NOT legacy ' +
+      'pre-2007 binary .doc/.xls/.ppt, which are reported back as unreadable. Skips other binary files and common ' +
+      'build/dependency folders (node_modules, .git, dist, bin, obj, etc). Set invert: true to instead list files that ' +
+      'do NOT contain the query - e.g. "which worksheets are missing this link" - narrowed with extensions (e.g. ' +
+      '["docx"]) so it only considers the file types you actually mean. Not a full indexer, so results can be ' +
       'truncated on very large trees (e.g. searching an entire drive without narrowing path).',
     {
       query: z.string().describe('Text to search for, or a regular expression if regex is true.'),
       path: z.string().optional().describe('Absolute path to scope the search to a file or folder. Defaults to every allowed root.'),
       regex: z.boolean().optional(),
       caseSensitive: z.boolean().optional(),
+      extensions: z.array(z.string()).optional().describe('Restrict to these file extensions, e.g. ["docx", "xlsx"]. Defaults to every file type.'),
+      invert: z.boolean().optional().describe('List files that do NOT contain query, instead of per-line matches. Strongly recommend pairing with extensions.'),
       maxResults: z.number().int().min(1).max(500).optional().describe('Defaults to 200.'),
     },
-    async ({ query, path, regex, caseSensitive, maxResults }) => {
+    async ({ query, path, regex, caseSensitive, extensions, invert, maxResults }) => {
       try {
-        return asToolResult(await search.search(query, { path, regex, caseSensitive, maxResults }));
+        return asToolResult(await search.search(query, { path, regex, caseSensitive, extensions, invert, maxResults }));
       } catch (err) {
         return asToolError(err);
       }

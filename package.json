@@ -19,6 +19,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "archiver": "^8.0.0",
     "express": "^5.2.1",
+    "jszip": "^3.10.2",
     "zod": "^4.6.7"
   }
 }

@@ -1,7 +1,9 @@
 import { promises as fs } from 'fs';
 import path from 'path';
+import { isSupportedOfficeExtension, extractOfficeText } from './officeTextExtractor.js';
 
 const MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024; // skip anything bigger - not worth scanning, and keeps per-file reads fast
+const MAX_OFFICE_FILE_SIZE_BYTES = 20 * 1024 * 1024; // Office files carry images/media the text extraction never reads, so a higher ceiling is safe
 const MAX_RESULTS_DEFAULT = 200;
 const MAX_RESULTS_CAP = 500;
 const MAX_FILES_SCANNED = 20000;
@@ -34,12 +36,26 @@ export class SearchService {
 
   /**
    * @param {string} query Literal substring, or a regular expression if `regex` is true.
-   * @param {{ path?: string, regex?: boolean, caseSensitive?: boolean, maxResults?: number }} [options]
-   * @returns {Promise<{ matches: Array<{file: string, line: number, text: string}>, filesScanned: number, truncated: boolean }>}
+   * @param {{
+   *   path?: string, regex?: boolean, caseSensitive?: boolean, maxResults?: number,
+   *   extensions?: string[], invert?: boolean
+   * }} [options] `extensions` restricts which files are considered at all, e.g. ['.docx', '.xlsx'].
+   *   `invert` flips the result to "files that do NOT contain query" instead of per-line matches -
+   *   for questions like "which of these worksheets are missing X".
+   * @returns {Promise<
+   *   { matches: Array<{file: string, line: number, text: string}>, filesScanned: number, truncated: boolean } |
+   *   { filesWithoutMatch: string[], unreadableFiles: string[], filesScanned: number, truncated: boolean }
+   * >}
    */
-  async search(query, { path: scopePath, regex = false, caseSensitive = false, maxResults = MAX_RESULTS_DEFAULT } = {}) {
+  async search(query, {
+    path: scopePath, regex = false, caseSensitive = false, maxResults = MAX_RESULTS_DEFAULT,
+    extensions, invert = false,
+  } = {}) {
     if (!query) throw new Error('query is required.');
     const cappedMaxResults = Math.min(Math.max(maxResults, 1), MAX_RESULTS_CAP);
+    const extensionFilter = extensions?.length
+      ? new Set(extensions.map(e => (e.startsWith('.') ? e : `.${e}`).toLowerCase()))
+      : null;
 
     let matcher;
     if (regex) {
@@ -58,6 +74,8 @@ export class SearchService {
       : this._filesystem.listAllowedRoots();
 
     const matches = [];
+    const filesWithoutMatch = [];
+    const unreadableFiles = [];
     const startedAt = Date.now();
     let filesScanned = 0;
     let truncated = false;
@@ -65,33 +83,55 @@ export class SearchService {
     outer:
     for (const root of roots) {
       for await (const filePath of this._iterFiles(root)) {
-        if (Date.now() - startedAt > MAX_TIME_MS || filesScanned >= MAX_FILES_SCANNED) {
+        // Time cap applies regardless of the extension filter - walking a huge
+        // tree still costs time even for files that then get skipped below.
+        if (Date.now() - startedAt > MAX_TIME_MS) {
+          truncated = true;
+          break outer;
+        }
+        if (extensionFilter && !extensionFilter.has(path.extname(filePath).toLowerCase())) continue;
+        if (filesScanned >= MAX_FILES_SCANNED) {
           truncated = true;
           break outer;
         }
         filesScanned++;
 
         const content = await this._readIfSearchableText(filePath);
-        if (content === null) continue;
+        if (content === null) {
+          if (invert) unreadableFiles.push(filePath);
+          continue;
+        }
 
         const lines = content.split(/\r?\n/);
+        let fileMatched = false;
         for (let i = 0; i < lines.length; i++) {
-          if (matcher.test(lines[i])) {
-            matches.push({
-              file: filePath,
-              line: i + 1,
-              text: lines[i].length > MAX_LINE_LENGTH ? lines[i].slice(0, MAX_LINE_LENGTH) + '…' : lines[i],
-            });
-            if (matches.length >= cappedMaxResults) {
-              truncated = true;
-              break outer;
-            }
+          if (!matcher.test(lines[i])) continue;
+          fileMatched = true;
+          if (invert) break; // invert mode only needs to know whether it matched at all
+          matches.push({
+            file: filePath,
+            line: i + 1,
+            text: lines[i].length > MAX_LINE_LENGTH ? lines[i].slice(0, MAX_LINE_LENGTH) + '…' : lines[i],
+          });
+          if (matches.length >= cappedMaxResults) {
+            truncated = true;
+            break outer;
+          }
+        }
+
+        if (invert && !fileMatched) {
+          filesWithoutMatch.push(filePath);
+          if (filesWithoutMatch.length >= cappedMaxResults) {
+            truncated = true;
+            break outer;
           }
         }
       }
     }
 
-    return { matches, filesScanned, truncated };
+    return invert
+      ? { filesWithoutMatch, unreadableFiles, filesScanned, truncated }
+      : { matches, filesScanned, truncated };
   }
 
   /** Yields every file under `rootPath` (or just `rootPath` itself if it's a file), pruning skip-listed directories. */
@@ -126,10 +166,25 @@ export class SearchService {
     }
   }
 
-  /** Returns file contents as utf-8 text, or null if it's binary, empty, too large, or unreadable. */
+  /**
+   * Returns searchable text for a file, or null if it's binary, empty, too
+   * large, or unreadable. Office Open XML documents (.docx/.xlsx/.pptx etc)
+   * take a dedicated path via officeTextExtractor.js - they're zip
+   * archives at the byte level, so the binary-sniff heuristic below would
+   * otherwise (correctly, but unhelpfully) flag every one of them as binary.
+   */
   async _readIfSearchableText(filePath) {
     const stat = await fs.stat(filePath).catch(() => null);
-    if (!stat || stat.size === 0 || stat.size > MAX_FILE_SIZE_BYTES) return null;
+    if (!stat || stat.size === 0) return null;
+
+    const extension = path.extname(filePath);
+    if (isSupportedOfficeExtension(extension)) {
+      if (stat.size > MAX_OFFICE_FILE_SIZE_BYTES) return null;
+      const buffer = await fs.readFile(filePath).catch(() => null);
+      return buffer ? extractOfficeText(buffer, extension) : null;
+    }
+
+    if (stat.size > MAX_FILE_SIZE_BYTES) return null;
 
     try {
       const fd = await fs.open(filePath, 'r');
