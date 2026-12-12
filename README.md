@@ -84,10 +84,19 @@ This needs **two** separate custom connectors in claude.ai → Settings → Plug
 
 | Connector | URL | Header |
 |---|---|---|
-| Outlook | tunnel URL for port 8787 + `/mcp` | `Authorization: Bearer <outlookAuthToken>` |
-| Filesystem | tunnel URL for port 8788 + `/mcp` | `Authorization: Bearer <filesystemAuthToken>` |
+| Outlook | `https://cal.simonrundell.com/mcp` (stable) | `Authorization: Bearer <outlookAuthToken>` |
+| Filesystem | `https://cal.simonrundell.com/fs-mcp` (stable) | `Authorization: Bearer <filesystemAuthToken>` |
 
-The quick-tunnel URLs rotate on every restart (right-click the tray icon → **Copy tunnel URL** under each section to get the current one). If you set up a stable reverse proxy (see the original `outlook-calendar-mcp` README for the Apache pattern used for the calendar side), do the same for port 8788 under a different path/subdomain — don't reuse the same public hostname for both without distinguishing paths, since they're different tools with different trust levels.
+Both are served by the same Apache reverse proxy on the LAN (`192.168.0.118`, same box as the original calendar setup) — one hostname, two distinct paths, same pattern as the existing `/mcp` block but pointed at port 8788 instead of 8787:
+
+```apache
+ProxyPass /fs-mcp http://192.168.0.14:8788/mcp flushpackets=on
+ProxyPassReverse /fs-mcp http://192.168.0.14:8788/mcp
+```
+
+Present in both `cal.simonrundell.com.conf` and `cal.simonrundell.com-le-ssl.conf`, alongside the existing `/mcp` block. The two paths are deliberately distinct even though they share a hostname — they carry different bearer tokens and different trust levels (read-only-ish calendar vs. filesystem CRUD), so nothing should ever conflate them.
+
+The Cloudflare quick-tunnel path described above still works as a fallback and still auto-starts via the tray monitor, but the Apache path is the one actually in use — it doesn't rotate like the quick tunnel does.
 
 ### Filesystem access and security
 
